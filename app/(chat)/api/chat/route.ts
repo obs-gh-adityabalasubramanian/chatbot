@@ -38,6 +38,10 @@ import { ChatSDKError } from '@/lib/errors';
 import type { ChatMessage } from '@/lib/types';
 import type { ChatModel } from '@/lib/ai/models';
 import type { VisibilityType } from '@/components/visibility-selector';
+import { trace, context, SpanStatusCode } from '@opentelemetry/api';
+import { SeverityNumber } from '@opentelemetry/api-logs';
+import { logger, tracer } from '@/otel-server';
+import { recordChatRequest, recordHttpRequest } from '@/lib/metrics';
 
 export const maxDuration = 60;
 
@@ -64,12 +68,21 @@ export function getStreamContext() {
 }
 
 export async function POST(request: Request) {
+  const startTime = Date.now();
+  const span = tracer.startSpan('chat.post');
+  let selectedChatModel = 'unknown'; // Initialize for error handling
   let requestBody: PostRequestBody;
+
+  // Set span in context
+  trace.setSpan(context.active(), span);
 
   try {
     const json = await request.json();
     requestBody = postRequestBodySchema.parse(json);
   } catch (_) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: 'Invalid request body' });
+    recordHttpRequest('POST', '/api/chat', 400, Date.now() - startTime);
+    span.end();
     return new ChatSDKError('bad_request:api').toResponse();
   }
 
@@ -77,7 +90,6 @@ export async function POST(request: Request) {
     const {
       id,
       message,
-      selectedChatModel,
       selectedVisibilityType,
     }: {
       id: string;
@@ -86,13 +98,47 @@ export async function POST(request: Request) {
       selectedVisibilityType: VisibilityType;
     } = requestBody;
 
+    // Update the selectedChatModel variable for error handling
+    selectedChatModel = requestBody.selectedChatModel;
+
+    span.setAttributes({
+      'chat.id': id,
+      'chat.model': selectedChatModel,
+      'chat.visibility': selectedVisibilityType,
+    });
+
+    logger.emit({
+      severityNumber: SeverityNumber.INFO,
+      severityText: 'INFO',
+      body: 'Chat request received',
+      attributes: {
+        chatId: id,
+        model: selectedChatModel,
+        visibility: selectedVisibilityType,
+      },
+    });
+
     const session = await auth();
 
     if (!session?.user) {
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'Unauthorized' });
+      recordHttpRequest('POST', '/api/chat', 401, Date.now() - startTime);
+
+      logger.emit({
+        severityNumber: SeverityNumber.WARN,
+        severityText: 'WARN',
+        body: 'Unauthorized chat request',
+        attributes: { chatId: id },
+      });
+
       return new ChatSDKError('unauthorized:chat').toResponse();
     }
 
     const userType: UserType = session.user.type;
+    span.setAttributes({
+      'user.id': session.user.id,
+      'user.type': userType,
+    });
 
     const messageCount = await getMessageCountByUserId({
       id: session.user.id,
@@ -100,6 +146,20 @@ export async function POST(request: Request) {
     });
 
     if (messageCount > entitlementsByUserType[userType].maxMessagesPerDay) {
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'Rate limit exceeded' });
+      recordHttpRequest('POST', '/api/chat', 429, Date.now() - startTime);
+
+      logger.emit({
+        severityNumber: SeverityNumber.WARN,
+        severityText: 'WARN',
+        body: 'Rate limit exceeded for user',
+        attributes: {
+          userId: session.user.id,
+          messageCount,
+          limit: entitlementsByUserType[userType].maxMessagesPerDay,
+        },
+      });
+
       return new ChatSDKError('rate_limit:chat').toResponse();
     }
 
@@ -223,39 +283,103 @@ export async function POST(request: Request) {
         ),
       );
     } else {
+      const duration = Date.now() - startTime;
+      recordChatRequest(selectedChatModel, 'success', duration);
+      recordHttpRequest('POST', '/api/chat', 200, duration);
+
+      span.setStatus({ code: SpanStatusCode.OK });
+      span.setAttributes({
+        'chat.response.duration_ms': duration,
+        'chat.response.status': 'success',
+      });
+
+      logger.emit({
+        severityNumber: SeverityNumber.INFO,
+        severityText: 'INFO',
+        body: 'Chat request completed successfully',
+        attributes: {
+          chatId: id,
+          userId: session.user.id,
+          model: selectedChatModel,
+          duration,
+        },
+      });
+
       return new Response(stream.pipeThrough(new JsonToSseTransformStream()));
     }
   } catch (error) {
+    const duration = Date.now() - startTime;
+    span.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error).message });
+    recordChatRequest(selectedChatModel, 'error', duration);
+    recordHttpRequest('POST', '/api/chat', 500, duration);
+
+    logger.emit({
+      severityNumber: SeverityNumber.ERROR,
+      severityText: 'ERROR',
+      body: 'Unhandled error in chat API',
+      attributes: {
+        error: (error as Error).message,
+        duration,
+      },
+    });
+
     if (error instanceof ChatSDKError) {
       return error.toResponse();
     }
 
     console.error('Unhandled error in chat API:', error);
     return new ChatSDKError('offline:chat').toResponse();
+  } finally {
+    span.end();
   }
 }
 
 export async function DELETE(request: Request) {
+  const span = tracer.startSpan('chat.delete');
+  trace.setSpan(context.active(), span);
+
   const { searchParams } = new URL(request.url);
   const id = searchParams.get('id');
 
   if (!id) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: 'Missing chat ID' });
+    span.end();
     return new ChatSDKError('bad_request:api').toResponse();
   }
+
+  span.setAttributes({ 'chat.id': id });
 
   const session = await auth();
 
   if (!session?.user) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: 'Unauthorized' });
+    span.end();
     return new ChatSDKError('unauthorized:chat').toResponse();
   }
+
+  span.setAttributes({ 'user.id': session.user.id });
 
   const chat = await getChatById({ id });
 
   if (chat.userId !== session.user.id) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: 'Forbidden' });
+    span.end();
     return new ChatSDKError('forbidden:chat').toResponse();
   }
 
   const deletedChat = await deleteChatById({ id });
 
+  span.setStatus({ code: SpanStatusCode.OK });
+  logger.emit({
+    severityNumber: SeverityNumber.INFO,
+    severityText: 'INFO',
+    body: 'Chat deleted successfully',
+    attributes: {
+      chatId: id,
+      userId: session.user.id,
+    },
+  });
+
+  span.end();
   return Response.json(deletedChat, { status: 200 });
 }

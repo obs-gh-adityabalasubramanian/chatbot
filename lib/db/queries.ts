@@ -33,6 +33,9 @@ import { generateUUID } from '../utils';
 import { generateHashedPassword } from './utils';
 import type { VisibilityType } from '@/components/visibility-selector';
 import { ChatSDKError } from '../errors';
+import { trace, context, SpanStatusCode } from '@opentelemetry/api';
+import { SeverityNumber } from '@opentelemetry/api-logs';
+import { logger, tracer } from '@/otel-server';
 
 // Optionally, if not using email/pass login, you can
 // use the Drizzle adapter for Auth.js / NextAuth
@@ -43,13 +46,41 @@ const client = postgres(process.env.POSTGRES_URL!);
 const db = drizzle(client);
 
 export async function getUser(email: string): Promise<Array<User>> {
+  const span = tracer.startSpan('db.getUser');
+
   try {
-    return await db.select().from(user).where(eq(user.email, email));
+    trace.setSpan(context.active(), span);
+    span.setAttributes({ 'db.operation': 'select', 'user.email': email });
+
+    const result = await db.select().from(user).where(eq(user.email, email));
+
+    span.setStatus({ code: SpanStatusCode.OK });
+    span.setAttributes({ 'db.result.count': result.length });
+
+    logger.emit({
+      severityNumber: SeverityNumber.DEBUG,
+      severityText: 'DEBUG',
+      body: 'User query executed',
+      attributes: { email, resultCount: result.length },
+    });
+
+    return result;
   } catch (error) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error).message });
+
+    logger.emit({
+      severityNumber: SeverityNumber.ERROR,
+      severityText: 'ERROR',
+      body: 'Failed to get user by email',
+      attributes: { email, error: (error as Error).message },
+    });
+
     throw new ChatSDKError(
       'bad_request:database',
       'Failed to get user by email',
     );
+  } finally {
+    span.end();
   }
 }
 
@@ -213,10 +244,48 @@ export async function saveMessages({
 }: {
   messages: Array<DBMessage>;
 }) {
+  const span = tracer.startSpan('db.saveMessages');
+
   try {
-    return await db.insert(message).values(messages);
+    trace.setSpan(context.active(), span);
+    span.setAttributes({
+      'db.operation': 'insert',
+      'messages.count': messages.length,
+      'chat.id': messages[0]?.chatId,
+    });
+
+    const result = await db.insert(message).values(messages);
+
+    span.setStatus({ code: SpanStatusCode.OK });
+
+    logger.emit({
+      severityNumber: SeverityNumber.INFO,
+      severityText: 'INFO',
+      body: 'Messages saved successfully',
+      attributes: {
+        messageCount: messages.length,
+        chatId: messages[0]?.chatId,
+      },
+    });
+
+    return result;
   } catch (error) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error).message });
+
+    logger.emit({
+      severityNumber: SeverityNumber.ERROR,
+      severityText: 'ERROR',
+      body: 'Failed to save messages',
+      attributes: {
+        messageCount: messages.length,
+        chatId: messages[0]?.chatId,
+        error: (error as Error).message,
+      },
+    });
+
     throw new ChatSDKError('bad_request:database', 'Failed to save messages');
+  } finally {
+    span.end();
   }
 }
 
